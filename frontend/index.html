@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>arXiv digest</title>
+  <style>
+    :root { --fg:#111; --muted:#666; --bg:#fafafa; --line:#ddd; --accent:#0a58ca; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      background: var(--bg); color: var(--fg);
+      max-width: 560px; margin: 48px auto; padding: 0 20px;
+      line-height: 1.5;
+    }
+    h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.5px; }
+    .sub { color: var(--muted); margin: 0 0 32px; font-size: 13px; }
+    fieldset { border: 1px solid var(--line); padding: 16px; margin: 0 0 16px; background: white; }
+    legend { padding: 0 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; }
+    label { display: block; font-size: 13px; margin-top: 12px; }
+    label:first-of-type { margin-top: 0; }
+    input[type=email], input[type=number], input[type=text] {
+      width: 100%; padding: 8px 10px; border: 1px solid var(--line);
+      font: inherit; background: white; margin-top: 4px;
+    }
+    .row { display: flex; gap: 12px; }
+    .row > label { flex: 1; }
+    .checks { display: flex; gap: 16px; margin-top: 6px; }
+    .checks label { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+    .checks input { margin: 0; }
+    .hint { color: var(--muted); font-size: 11px; margin-top: 4px; }
+    button {
+      background: var(--fg); color: white; border: 0; padding: 10px 16px;
+      font: inherit; cursor: pointer; width: 100%;
+    }
+    button:hover { background: var(--accent); }
+    button:disabled { background: var(--muted); cursor: wait; }
+    #status { margin-top: 16px; font-size: 13px; min-height: 20px; }
+    .ok { color: #0a7a3b; }
+    .err { color: #b03030; }
+    footer { margin-top: 32px; color: var(--muted); font-size: 11px; text-align: center; }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <h1>arXiv digest</h1>
+  <p class="sub">Three papers in your inbox each morning. Pick topics, tune the knobs.</p>
+
+  <form id="f">
+    <fieldset>
+      <legend>Email</legend>
+      <label>
+        Address
+        <input type="email" name="email" required autocomplete="email" placeholder="you@example.com">
+      </label>
+      <p class="hint">You'll get a confirmation link before anything is sent.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Topics</legend>
+      <div class="checks">
+        <label><input type="checkbox" name="topics" value="ai" checked> AI</label>
+        <label><input type="checkbox" name="topics" value="nlp" checked> NLP</label>
+        <label><input type="checkbox" name="topics" value="llm" checked> LLM</label>
+      </div>
+      <label style="margin-top:14px">
+        Boost keywords (comma-separated, optional)
+        <input type="text" name="keywords" placeholder="retrieval, agents, evaluation">
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Tuning</legend>
+      <div class="row">
+        <label>
+          Papers / day
+          <input type="number" name="num_papers" min="1" max="10" value="3">
+        </label>
+        <label>
+          Send hour (UTC, 0-23)
+          <input type="number" name="send_hour_utc" min="0" max="23" value="13">
+        </label>
+        <label>
+          Recency half-life (days)
+          <input type="number" name="half_life_days" min="1" max="180" value="14">
+        </label>
+      </div>
+      <p class="hint">
+        Lower half-life → newer papers win. Higher → citation count matters more.
+      </p>
+    </fieldset>
+
+    <button type="submit" id="go">Subscribe</button>
+    <div id="status"></div>
+  </form>
+
+  <footer>
+    Sources: arXiv API · Semantic Scholar (citations).
+    Already a subscriber? Use the manage link in your last digest.
+  </footer>
+
+<script>
+// API_URL is injected at deploy time. Falls back to same-origin /api during dev.
+const API_URL = window.ARXIV_API_URL || "";
+
+const form = document.getElementById("f");
+const status = document.getElementById("status");
+const btn = document.getElementById("go");
+
+// If a manage token is in the URL (?token=...), prefill from /preferences.
+const urlToken = new URLSearchParams(location.search).get("token");
+if (urlToken) {
+  btn.textContent = "Save changes";
+  fetch(`${API_URL}/preferences?token=${encodeURIComponent(urlToken)}`)
+    .then(r => r.ok ? r.json() : Promise.reject(r))
+    .then(prefill)
+    .catch(() => say("Could not load existing preferences. Token may have expired.", "err"));
+}
+
+function prefill(p) {
+  form.email.value = p.email;
+  form.email.disabled = true;
+  form.num_papers.value = p.num_papers;
+  form.send_hour_utc.value = p.send_hour_utc;
+  form.half_life_days.value = p.half_life_days;
+  form.keywords.value = (p.keywords || []).join(", ");
+  for (const cb of form.querySelectorAll("input[name=topics]")) {
+    cb.checked = p.topics.includes(cb.value);
+  }
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  btn.disabled = true; say("Working...", "");
+  const fd = new FormData(form);
+  const topics = fd.getAll("topics");
+  if (topics.length === 0) { say("Pick at least one topic.", "err"); btn.disabled = false; return; }
+  const body = {
+    email: fd.get("email"),
+    topics,
+    keywords: (fd.get("keywords") || "").split(",").map(s => s.trim()).filter(Boolean),
+    num_papers: Number(fd.get("num_papers")),
+    send_hour_utc: Number(fd.get("send_hour_utc")),
+    half_life_days: Number(fd.get("half_life_days")),
+  };
+  const isManage = Boolean(urlToken);
+  const url = isManage ? `${API_URL}/preferences` : `${API_URL}/subscribe`;
+  if (isManage) body.token = urlToken;
+
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+    say(isManage
+      ? "Saved."
+      : data.status === "already_subscribed"
+        ? "You're already subscribed. Check your inbox for past digests."
+        : "Check your inbox for a confirmation link.",
+      "ok");
+  } catch (err) {
+    say(`Error: ${err.message}`, "err");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function say(msg, cls) { status.textContent = msg; status.className = cls; }
+</script>
+</body>
+</html>
