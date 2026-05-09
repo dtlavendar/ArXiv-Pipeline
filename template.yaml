@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: arXiv daily digest — scheduled Lambda + small management API.
+
+Parameters:
+  SesSender:
+    Type: String
+    Description: Verified SES sender (e.g. digest@yourdomain.com)
+  SiteUrl:
+    Type: String
+    Description: Public URL of the static frontend (CloudFront or S3 website).
+  TokenSecret:
+    Type: String
+    NoEcho: true
+    Description: HMAC secret for signed confirm/unsubscribe links.
+  S2ApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional Semantic Scholar API key (raises rate limits).
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 60
+    MemorySize: 512
+    Architectures: [arm64]
+    Environment:
+      Variables:
+        USERS_TABLE: !Ref UsersTable
+        SENT_TABLE: !Ref SentTable
+        SES_SENDER: !Ref SesSender
+        SITE_URL: !Ref SiteUrl
+        TOKEN_SECRET: !Ref TokenSecret
+        S2_API_KEY: !Ref S2ApiKey
+        CANDIDATE_POOL: "150"
+
+Resources:
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: email, AttributeType: S }
+      KeySchema:
+        - { AttributeName: email, KeyType: HASH }
+
+  SentTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: email,     AttributeType: S }
+        - { AttributeName: arxiv_id,  AttributeType: S }
+      KeySchema:
+        - { AttributeName: email,    KeyType: HASH }
+        - { AttributeName: arxiv_id, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  ApiFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: arxiv_digest.api_handler.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref UsersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SentTable }
+        - Statement:
+            - Effect: Allow
+              Action: ses:SendEmail
+              Resource: "*"
+      Environment:
+        Variables:
+          API_URL: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+      Events:
+        Subscribe:    { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: /subscribe } }
+        Confirm:      { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET,  Path: /confirm } }
+        Unsubscribe:  { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET,  Path: /unsubscribe } }
+        PrefsRead:    { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: GET,  Path: /preferences } }
+        PrefsWrite:   { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Method: POST, Path: /preferences } }
+
+  DigestFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: arxiv_digest.digest_handler.lambda_handler
+      Timeout: 600
+      MemorySize: 1024
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref UsersTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref SentTable }
+        - Statement:
+            - Effect: Allow
+              Action: ses:SendEmail
+              Resource: "*"
+      Environment:
+        Variables:
+          API_URL: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+      Events:
+        Hourly:
+          Type: Schedule
+          Properties:
+            # Runs at minute 0 of every hour. The handler filters by user.send_hour_utc.
+            Schedule: cron(0 * * * ? *)
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: ["Content-Type"]
+        AllowMethods: [GET, POST, OPTIONS]
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the management API
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  UsersTableName:
+    Value: !Ref UsersTable
+  SentTableName:
+    Value: !Ref SentTable
